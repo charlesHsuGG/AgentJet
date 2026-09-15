@@ -4,6 +4,7 @@ import atexit
 import json
 import os
 import time
+import traceback
 from typing import TYPE_CHECKING
 
 import zmq
@@ -172,6 +173,7 @@ class InterchangeClient:
                     logger.info(f"[client] {self.episode_uuid} | after send_string (send llm call result)")
         except Exception:
             logger.exception(f"[client] {self.episode_uuid} | Exception occurred in service loop.")
+            traceback.print_exc()
         finally:
             self.socket.close()
             if DEBUG:

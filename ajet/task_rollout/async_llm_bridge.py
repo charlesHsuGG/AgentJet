@@ -74,16 +74,17 @@ class AsyncLlmBridge(object):
                 updated_sampling_params.update(sampling_params)
             if custom_sampling_params:
                 max_completion_tokens, max_tokens = custom_sampling_params.pop("max_completion_tokens", None), custom_sampling_params.pop("max_tokens", None)
-                if max_completion_tokens is None:
+                if max_completion_tokens is None and max_tokens is not None:
                     max_completion_tokens = max_tokens
-                if max_completion_tokens >= self.config.ajet.rollout.max_response_length_in_one_turn:
-                    response_length_eps = 16  # Reserve a few tokens for later handling of special tokens like lm_start.
-                    max_completion_tokens = self.config.ajet.rollout.max_response_length_in_one_turn - response_length_eps
-                custom_sampling_params.update({"max_completion_tokens": max_completion_tokens})
+                
+                if max_completion_tokens is not None:
+                    if max_completion_tokens >= self.config.ajet.rollout.max_response_length_in_one_turn:
+                        max_completion_tokens = self.config.ajet.rollout.max_response_length_in_one_turn - 16
+                    custom_sampling_params.update({"max_completion_tokens": max_completion_tokens})
                 updated_sampling_params.update(custom_sampling_params)
 
             extra_body = updated_sampling_params.pop("extra_body", {})
-            updated_sampling_params.update({"logprobs": 1, **extra_body})
+            updated_sampling_params.update({"logprobs": 1, "return_token_ids": True, **extra_body})
 
             # input_messages = copy.deepcopy(messages)
             # # the input (prompt) sequence as text
@@ -124,6 +125,7 @@ class AsyncLlmBridge(object):
                 token_ids = completion.choices[0].token_ids if hasattr(completion.choices[0], "token_ids") else []
                 if not token_ids:
                     token_ids = self.tokenizer([logprob.token for logprob in resp_logprobs], add_special_tokens=False)["input_ids"]
+                    token_ids = [token_id[0] for token_id in token_ids]
 
                 for i, logprob in enumerate(resp_logprobs):
                     token_logprobs.append(TokenAndProb(
@@ -140,17 +142,18 @@ class AsyncLlmBridge(object):
             if message.get("reasoning_content", None):
                 preview_content = f"<think>\n{message['reasoning_content'][:50]}...\n</think>\n{preview_content}..."
 
-            logger.info(
-                f"Received response from server {server_address} with finish_reason: {completion.choices[0].finish_reason}, "
-                f"tool_calls: {message.get('tool_calls', [])}, content: {preview_content}, "
-                f"tokens: {[token_logprob.token_id for token_logprob in token_logprobs[:50]]}"
-            )
-
             usage = {
                 "prompt_tokens": completion.usage.prompt_tokens if completion.usage else None,
                 "completion_tokens": completion.usage.completion_tokens if completion.usage else None,  # type: ignore
                 "total_tokens": completion.usage.total_tokens if completion.usage else None,  # type: ignore
             }
+
+            logger.info(
+                f"Received response from server {server_address} with finish_reason: {completion.choices[0].finish_reason}, "
+                f"tool_calls: {message.get('tool_calls', [])}, content: {preview_content}, "
+                f"tokens: {[token_logprob.token_id for token_logprob in token_logprobs[:50]]}, "
+                f"completion_tokens_length: {usage['completion_tokens']}, total_tokens_length: {usage['total_tokens']}"
+            )
 
             return {
                 "role": message["role"],
