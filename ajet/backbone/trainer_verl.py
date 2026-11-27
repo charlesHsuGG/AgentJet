@@ -11,47 +11,78 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+"""AgentJet trainer built on the verl V1 trainer (``verl.trainer.ppo.v1``).
 
+The V1 trainer no longer passes ``DataProto`` batches around. Every stage reads and writes
+TransferQueue (TQ) fields by key, and rollout is delegated to an "agent loop manager" whose only
+contract is ``generate_sequences(batch)`` plus "put the outputs into TQ". One training step:
+
+1. ``PPOTrainer._submit_batch_to_rollout`` registers each dataloader row as a prompt group
+   ``{uid}`` in TQ partition ``"train"`` (tag ``is_prompt/status/global_steps``).
+2. ``AjetAgentLoopManager.generate_sequences`` runs the AgentJet rollout (blocking), tokenizes the
+   context trackers and writes every sample as ``{uid}_{episode_index}_{sample_index}``, then
+   marks the prompt groups ``finished``.
+3. ``ReplayBuffer.sample`` -> balance -> old_log_prob -> ref -> values -> advantage -> update.
+   Only the advantage stage is overridden here, to keep AgentJet's GRPO variants and the
+   episode-level loss weight.
+
+Only ``trainer.v1.trainer_mode=sync`` is supported: AgentJet's rollout returns a whole batch at
+once, so the asynchronous modes would not overlap anything.
+"""
 
 import os
+import time
 import uuid
 from collections import defaultdict
-from copy import deepcopy
-from pprint import pprint
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 import torch
-import verl
+import transfer_queue as tq
 from beast_logger import print_dict
 from loguru import logger
-from packaging import version
-from tqdm import tqdm
+from tensordict import TensorDict
+from torchdata.stateful_dataloader import StatefulDataLoader
+from transfer_queue import KVBatchMeta
 from verl import DataProto
-# from verl.experimental.dataset.sampler import AbstractCurriculumSampler
 from verl.trainer.config import AlgoConfig
 from verl.trainer.ppo import core_algos
-from verl.trainer.ppo.core_algos import AdvantageEstimator, agg_loss
-from verl.trainer.ppo.metric_utils import (compute_data_metrics,
-                                           compute_throughout_metrics,
-                                           compute_timing_metrics,
-                                           compute_variance_proxy_metrics)
-from verl.trainer.ppo.ray_trainer import (RayPPOTrainer, apply_kl_penalty,
-                                          compute_response_mask)
-from verl.trainer.ppo.reward import extract_reward
-from verl.trainer.ppo.utils import Role
-from verl.utils.checkpoint.checkpoint_manager import should_save_ckpt_esi
-from verl.utils.debug import marked_timer
-from verl.utils.metric import reduce_metrics
+from verl.trainer.ppo.core_algos import AdvantageEstimator
+from verl.trainer.ppo.rollout_corr_helper import compute_rollout_correction_and_add_to_batch
+from verl.trainer.ppo.trainer_utils import apply_kl_penalty, compute_response_mask
+from verl.trainer.ppo.utils import create_rl_sampler
+from verl.trainer.ppo.v1 import PPOTrainerSync
+from verl.trainer.ppo.v1.replay_buffer import ReplayBuffer
+from verl.utils import tensordict_utils as tu
+from verl.utils.dataset.dataloader import resolve_gen_batch_size
+from verl.utils.dataset.rl_dataset import collate_fn
+from verl.utils.tensordict_utils import list_of_dict_to_tensordict
+from verl.workers.utils.padding import response_to_nested
 
-from ajet.backbone.warm_up import warm_up_process
-from ajet.context_tracker.single_agent_tracking import \
-    SingleAgentContextTracker
+from ajet.context_tracker.single_agent_tracking import SingleAgentContextTracker
 from ajet.schema.task import Task
-from ajet.task_reader import dict_to_ajet_task
+from ajet.schema.trajectory import Sample
+from ajet.task_reader import RouterTaskReader, dict_to_ajet_task, task_to_standard_dataset
 from ajet.task_rollout.native_parallel_worker import VerlRolloutManager
-from ajet.utils.metric_helper import (save_trajectory_as_json_file,
-                                      update_metrics)
+from ajet.utils.metric_helper import save_trajectory_as_json_file, update_metrics
+
+TRAIN_PARTITION = "train"
+_TASK_FIELDS = ("task_id", "main_query", "env_type", "metadata", "init_messages")
+
+# Estimators that need inputs the AgentJet rollout does not produce.
+# REMAX needs a greedy baseline rollout, GDPO per-dimension rewards, the optimal-token
+# baselines ``sum_pi_squared`` from the actor.
+_UNSUPPORTED_ADV_ESTIMATORS = {
+    AdvantageEstimator.REMAX,
+    AdvantageEstimator.GDPO,
+    AdvantageEstimator.OPTIMAL_TOKEN_BASELINE,
+    AdvantageEstimator.TIR_OPTIMAL_TOKEN_BASELINE,
+}
+
+
+# #######################################
+# Reward / advantage helpers (backend agnostic, operate on padded DataProto)
+# #######################################
 
 
 def parse_reward_from_dataproto(data: DataProto) -> Tuple[torch.Tensor, Dict[str, Any]]:
@@ -98,7 +129,6 @@ def compute_reward(data: DataProto) -> tuple[torch.Tensor, dict[str, Any]]:
     Compute reward for a batch of data.
     Args:
         data: DataProto object containing the input data.
-        reward_fn: Reward function to compute the reward.
     Returns:
         Tuple of reward tensor and extra info dictionary.
     """
@@ -106,31 +136,8 @@ def compute_reward(data: DataProto) -> tuple[torch.Tensor, dict[str, Any]]:
     return reward_tensor, reward_extra_infos_dict
 
 
-def union_gen_batch_via_task_id(tasks, batch: DataProto, gen_batch_output: DataProto, discard_original_batch=False):
-    """
-    Union the gen_batch_output with the batch based on task_id.
-    """
-    if not discard_original_batch:
-        map_task_id_to_index = {t.task_id: i for i, t in enumerate(tasks)}
-        gen_task_task_ids = gen_batch_output.non_tensor_batch["task_ids"]
-        indices = [map_task_id_to_index[tid] for tid in gen_task_task_ids]
-        batch_extend = batch.select_idxs(indices)
-        batch_final = batch_extend.union(gen_batch_output)
-        return batch_final
-    else:
-        gen_batch_output.non_tensor_batch['uid'] = gen_batch_output.non_tensor_batch["task_ids"]
-        task_id_counter: Dict[str, int] = {}
-        for i, tid in enumerate(gen_batch_output.non_tensor_batch["task_ids"]):
-            if tid in task_id_counter:
-                task_id_counter[tid] += 1
-            else:
-                task_id_counter[tid] = 1
-        logger.info(f'task_id_counter: {task_id_counter}')
-        return gen_batch_output
-
-
 def import_or_export_data_proto(batch: DataProto, direction: str = "export", file: str = "./tmp.pkl") -> DataProto:
-    """Import or export a DataProto batch to/from a pickle file.
+    """Import or export a DataProto batch to/from a pickle file (debugging helper).
 
     Args:
         batch: The DataProto batch object. Used when direction is "export";
@@ -140,10 +147,6 @@ def import_or_export_data_proto(batch: DataProto, direction: str = "export", fil
 
     Returns:
         The DataProto batch — either the one just loaded (import) or the one just saved (export).
-
-    Raises:
-        ValueError: If direction is not "import" or "export".
-        FileNotFoundError: If direction is "import" and the file does not exist.
     """
     import pickle
     if direction == "export":
@@ -248,8 +251,7 @@ def compute_episode_level_loss_weight(data: DataProto) -> torch.Tensor:
     samples does not contribute more to the loss than one that emitted few.
 
     The weight is broadcast across the response dimension so it has the **same
-    shape as ``advantages``** ((bsz, response_length)); this lets it multiply
-    both the per-token policy-gradient term and the per-token KL term directly.
+    shape as ``advantages``** ((bsz, response_length)).
 
     Returns:
         A (bsz, response_length) tensor (matching ``data.batch["advantages"]``
@@ -294,9 +296,6 @@ def compute_advantage(
 ) -> DataProto:
     """Compute advantage estimates for policy optimization.
 
-    This function computes advantage estimates using various estimators like GAE, GRPO, REINFORCE++, etc.
-    The advantage estimates are used to guide policy optimization in RL algorithms.
-
     Args:
         data (DataProto): The data containing batched model outputs and inputs.
         adv_estimator (AdvantageEstimator): The advantage estimator to use (e.g., GAE, GRPO, REINFORCE++).
@@ -340,13 +339,12 @@ def compute_advantage(
                 config.pf_ppo.get("weight_pow"),
             )
     elif adv_estimator == AdvantageEstimator.GRPO:
-        # Initialize the mask for GRPO calculation
+        # The V1 trainer stores the trainable-token mask as ``response_mask`` already. Batches built
+        # the V0 way carry a full-sequence ``loss_mask`` instead, whose response part is used.
         grpo_calculation_mask = data.batch["response_mask"]
-        # If multi-turn, replace the mask with the relevant part of loss_mask
-        # Get length from the initial response mask
-        response_length = grpo_calculation_mask.size(1)
-        # This mask is the one intended for GRPO
-        grpo_calculation_mask = data.batch["loss_mask"][:, -response_length:]
+        if "loss_mask" in data.batch.keys():
+            response_length = grpo_calculation_mask.size(1)
+            grpo_calculation_mask = data.batch["loss_mask"][:, -response_length:]
         if advantage_estimation_episode_level:
             # Episode-scope baseline: every episode contributes equally to the
             # per-task baseline regardless of how many samples it produced.
@@ -408,742 +406,520 @@ def compute_advantage(
     return data
 
 
-class AjetRayPPOTrainer(RayPPOTrainer):
-    """Distributed PPO trainer using Ray for scalable reinforcement learning.
-    Slightly modified from RayPPOTrainer in verl.
+# #######################################
+# TransferQueue key helpers
+# #######################################
+
+
+def split_trajectory_key(key: str) -> Tuple[str, str]:
+    """``{uid}_{session}_{index}`` -> (``uid``, ``{uid}_{session}``).
+
+    The session (one AgentJet episode) id is derived from the key instead of the stored
+    ``episode_uuids`` field because ``upsample_batch_to_divisible_size`` copies all fields of a real
+    sample into the synthetic padding samples; their keys however are unique (``pad<hex>_<i>_0``).
+    """
+    uid, session_id, _ = key.rsplit("_", 2)
+    return uid, f"{uid}_{session_id}"
+
+
+def _scalar_extra_info(reward_extra: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """Keep only plain scalar entries; they travel through TQ inside ``extra_fields``."""
+    out: Dict[str, Any] = {}
+    for key, value in (reward_extra or {}).items():
+        if isinstance(value, (bool, int, float, str, np.number)):
+            out[key] = value.item() if isinstance(value, np.number) else value
+    return out
+
+
+# #######################################
+# Rollout: AgentJet rollout -> TransferQueue
+# #######################################
+
+
+class AjetAgentLoopManager:
+    """Replaces verl's ``AgentLoopManagerTQ`` with the AgentJet rollout engine.
+
+    verl V1 requires only that ``generate_sequences(batch)`` eventually puts its outputs into
+    TransferQueue and updates the prompt status tags. AgentJet's rollout is batch-synchronous, so
+    this call blocks until every task of the batch finished.
     """
 
-    def init_workers(self):
-        super().init_workers()
-
-        assert hasattr(self.async_rollout_manager, "agent_loop_workers")
-        assert len(self.async_rollout_manager.agent_loop_workers) == 1, "Please set `num_workers = 1` in `ajet/default_config/verl/verl_default.yaml`"
-
-        if version.parse(verl.__version__) >= version.parse("0.8.0"):
-            async_llm_client = self.llm_server_manager.get_client()  # pylint: disable=no-member
-        else:
-            from verl.experimental.agent_loop.agent_loop import \
-                AsyncLLMServerManager  # pylint: disable=import-outside-toplevel, no-name-in-module
-
-            servers = list(zip(self.async_rollout_manager.server_addresses, self.async_rollout_manager.server_handles, strict=True))
-
-            async_llm_client: AsyncLLMServerManager = AsyncLLMServerManager(
-                config=self.async_rollout_manager.config, servers=servers,
-                load_balancer_handle=self.async_rollout_manager.global_load_balancer
-            )
-
+    def __init__(self, config, llm_client, tokenizer, steps_per_epoch: Optional[int] = None):
+        self.config = config
+        self.tokenizer = tokenizer
+        self.steps_per_epoch = steps_per_epoch
         self.parallel_env = VerlRolloutManager(
-            config=self.config, async_llm_client=async_llm_client, max_parallel=self.config.ajet.rollout.max_env_worker,
-            tokenizer=self.tokenizer,
+            config=config,
+            async_llm_client=llm_client,
+            max_parallel=config.ajet.rollout.max_env_worker,
+            tokenizer=tokenizer,
+        )
+        self._metric_buffer: Dict[str, List[float]] = defaultdict(list)
+
+    def pop_metrics(self) -> Dict[str, float]:
+        """Rollout metrics gathered since the last call (averaged over refill rounds)."""
+        metrics = {key: float(np.mean(values)) for key, values in self._metric_buffer.items() if values}
+        self._metric_buffer.clear()
+        return metrics
+
+    def _update_interchange_server_status_flag(self, status: str, global_steps: int):
+        if self.config.ajet.enable_interchange_server and self.config.ajet.enable_swarm_mode:
+            from ajet.tuner_lib.experimental.interchange_utils import \
+                http_change_engine_status  # pylint: disable=import-outside-toplevel
+            http_change_engine_status(self.config, status, global_step=global_steps)
+
+    def generate_sequences(self, batch: TensorDict) -> None:
+        """Run the AgentJet rollout for ``batch`` and write the samples into TransferQueue."""
+        if "validate" in batch.keys() and bool(batch["validate"]):
+            raise RuntimeError("AjetPPOTrainer runs validation through AjetPPOTrainer._validate, not the agent loop.")
+
+        uids = [str(uid) for uid in batch["uid"]]
+        global_steps = int(batch["global_steps"])
+        columns = {key: list(batch[key]) for key in _TASK_FIELDS}
+        tasks: List[Task] = [dict_to_ajet_task({key: columns[key][i] for key in _TASK_FIELDS}) for i in range(len(uids))]
+        epoch = (global_steps - 1) // self.steps_per_epoch if self.steps_per_epoch else 0
+
+        self._update_interchange_server_status_flag("ENGINE.ROLLING", global_steps)
+        logger.info(f"start batch rollout, global_steps={global_steps}, task_ids={columns['task_id']}")
+        self.parallel_env.current_global_steps = global_steps
+        # rollout stage begin ✨✨✨✨✨✨✨✨✨✨✨✨✨✨✨✨✨✨✨✨✨
+        context_tracker_arr: List[SingleAgentContextTracker] = self.parallel_env.rollout(
+            tasks, mode="sample", epoch=f"train.{epoch}"
+        )
+        logger.info("end batch rollout")
+
+        num_samples = self._put_samples(context_tracker_arr, uids, columns["task_id"], global_steps)
+        logger.info(f"wrote {num_samples} samples of {len(context_tracker_arr)} episodes into TransferQueue")
+        self._record_rollout_metrics(context_tracker_arr, global_steps)
+        self._update_interchange_server_status_flag("ENGINE.WEIGHT_SYNCING", global_steps)
+
+    def _record_rollout_metrics(self, context_tracker_arr: List[SingleAgentContextTracker], global_steps: int):
+        if not context_tracker_arr:
+            return
+        metrics = {
+            "critic/llm_call_cnt": np.mean([traj.llm_call_cnt for traj in context_tracker_arr]),
+            "critic/madness_rate": np.mean([traj.reward_structure.madness for traj in context_tracker_arr]),
+            "critic/success_rate": np.mean([traj.reward_structure.success_rate for traj in context_tracker_arr]),
+            "critic/real_success_rate": np.mean(context_tracker_arr[0].current_batch_success_rate),
+            "critic/real_reward": np.mean(context_tracker_arr[0].current_batch_reward),
+        }
+        save_trajectory_as_json_file(context_tracker_arr, global_steps, self.config, prefix="train")
+        update_metrics(context_tracker_arr, metrics, prefix="train_")
+        for key, value in metrics.items():
+            if isinstance(value, torch.Tensor) and value.numel() == 1:
+                value = value.item()
+            if isinstance(value, (int, float, np.number)) and not isinstance(value, bool):
+                self._metric_buffer[key].append(float(value))
+
+    def _put_samples(
+        self,
+        context_tracker_arr: List[SingleAgentContextTracker],
+        uids: List[str],
+        task_ids: List[str],
+        global_steps: int,
+    ) -> int:
+        """Tokenize trackers, write samples and prompt status into TransferQueue."""
+        samples: List[Sample] = self.parallel_env.trajectories_to_samples(
+            context_tracker_arr, drop_remainder_for_world_size=False
+        )
+        swarm_mode = bool(self.config.ajet.enable_swarm_mode)
+
+        if swarm_mode:
+            # Swarm clients decide which tasks are rolled out; the dataloader prompts are placeholders.
+            # One new prompt group per task_id plays the role of the old ``uid = task_ids``.
+            tq.kv_clear(keys=uids, partition_id=TRAIN_PARTITION)
+            task_to_uid: Dict[str, str] = {}
+
+            def group_of(sample: Sample) -> Optional[str]:
+                return task_to_uid.setdefault(sample.task_id, uuid.uuid4().hex)
+        else:
+            fallback = {task_id: uid for uid, task_id in zip(uids, task_ids)}
+
+            def group_of(sample: Sample) -> Optional[str]:
+                idx = sample.task_batch_index
+                if 0 <= idx < len(uids) and task_ids[idx] == sample.task_id:
+                    return uids[idx]
+                return fallback.get(sample.task_id)
+
+        sessions: Dict[str, Dict[str, int]] = defaultdict(dict)  # uid -> {episode_uuid: session index}
+        sample_counter: Dict[Tuple[str, int], int] = defaultdict(int)
+        keys, fields, tags = [], [], []
+        for sample in samples:
+            uid = group_of(sample)
+            if uid is None:
+                logger.warning(f"Dropping a sample of task {sample.task_id!r}: it is not part of this batch.")
+                continue
+            session_id = sessions[uid].setdefault(sample.episode_uuid, len(sessions[uid]))
+            index = sample_counter[(uid, session_id)]
+            sample_counter[(uid, session_id)] += 1
+            field, tag = self._sample_to_record(sample, uid, session_id, global_steps)
+            keys.append(f"{uid}_{session_id}_{index}")
+            fields.append(field)
+            tags.append(tag)
+
+        if keys:
+            tq.kv_batch_put(
+                keys=keys, partition_id=TRAIN_PARTITION, fields=list_of_dict_to_tensordict(fields), tags=tags
+            )
+
+        # Publish the terminal status only after all trajectories are stored (same order as AgentLoopWorkerTQ).
+        if swarm_mode:
+            group_uids = list(task_to_uid.values())
+            if not group_uids:
+                raise RuntimeError("Swarm rollout produced no trainable sample.")
+        else:
+            group_uids = uids
+        prompt_tags = [
+            {"is_prompt": True, "status": "finished" if uid in sessions else "failure", "global_steps": global_steps}
+            for uid in group_uids
+        ]
+        tq.kv_batch_put(keys=group_uids, partition_id=TRAIN_PARTITION, tags=prompt_tags)
+        return len(keys)
+
+    def _sample_to_record(
+        self, sample: Sample, uid: str, session_id: int, global_steps: int
+    ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+        """One AgentJet ``Sample`` -> (TQ fields, TQ tag) in the AgentLoopWorkerTQ layout."""
+        max_prompt_length = self.config.ajet.data.max_prompt_length
+        max_response_length = self.config.ajet.data.max_response_length
+        if not sample.prompt_ids or not sample.response_ids:
+            raise RuntimeError(f"Sample of task {sample.task_id!r} has an empty prompt or response.")
+        if len(sample.prompt_ids) > max_prompt_length:
+            raise RuntimeError(f"Sample has prompt_ids length {len(sample.prompt_ids)} > {max_prompt_length}")
+        if len(sample.response_ids) > max_response_length:
+            raise RuntimeError(f"Sample has response_ids length {len(sample.response_ids)} > {max_response_length}")
+        assert len(sample.response_ids) == len(sample.response_loss_mask) == len(sample.response_logprobs), (
+            f"Sample has mismatched response lengths: {len(sample.response_ids)=}, "
+            f"{len(sample.response_loss_mask)=}, {len(sample.response_logprobs)=}"
         )
 
-    def _update_interchange_server_status_flag(self, status: str):
-        if self.config.ajet.enable_interchange_server:
-            if self.config.ajet.enable_swarm_mode:
-                from ajet.tuner_lib.experimental.interchange_utils import \
-                    http_change_engine_status  # pylint: disable=import-outside-toplevel
-                http_change_engine_status(self.config, status, global_step=self.global_steps)
+        prompts = torch.tensor(sample.prompt_ids, dtype=torch.int64)
+        responses = torch.tensor(sample.response_ids, dtype=torch.int64)
+        # In V1 ``response_mask`` is the trainable-token mask (1 = LLM token), i.e. AgentJet's loss mask.
+        response_mask = torch.tensor(sample.response_loss_mask, dtype=torch.int64)
+        input_ids = torch.cat([prompts, responses], dim=0)
+        # AgentJet samples are unpadded (attention mask is all ones), so positions are 0..L-1.
+        position_ids = torch.arange(input_ids.size(0), dtype=torch.int64)
+        # Weights version that generated the sample: PPOTrainerSync syncs version 0 in on_init_end and
+        # version N at the end of step N, so step N always rolls out with version N - 1 (no staleness).
+        weights_version = global_steps - 1
+        reward = float(sample.step_reward)
+        rm_scores = torch.zeros(responses.size(0), dtype=torch.float32)
+        rm_scores[-1] = reward
+        reward_extra_info = _scalar_extra_info(sample.reward_extra)
+        # names used by `algorithm.filter_groups.metric` in AgentJet configs
+        reward_extra_info.setdefault("seq_reward", reward)
+        reward_extra_info.setdefault("seq_final_reward", reward)
 
-    # #######################################
-    # training loop
-    # #######################################
-    def fit(self):  # noqa: C901
+        field = {
+            "prompts": prompts,
+            "responses": responses,
+            "response_mask": response_mask,
+            "loss_mask": response_mask.clone(),
+            "input_ids": input_ids,
+            "position_ids": position_ids,
+            "rm_scores": rm_scores,
+            "rollout_log_probs": torch.tensor(sample.response_logprobs, dtype=torch.float32),
+            "num_turns": len(sample.messages),
+            "uid": uid,
+            "session_id": session_id,
+            "task_ids": sample.task_id,
+            "episode_uuids": sample.episode_uuid,
+            "reference_advantage": float(sample.reference_advantage),
+            "global_steps": global_steps,
+            "extra_fields": {
+                "reward_extra_info": reward_extra_info,
+                "min_global_steps": weights_version,
+                "max_global_steps": weights_version,
+            },
+        }
+        prompt_len, response_len = prompts.size(0), responses.size(0)
+        tag = {
+            "status": "success",
+            "prompt_len": prompt_len,
+            "response_len": response_len,
+            "seq_len": prompt_len + response_len,
+            # dataloader step of the prompt
+            "global_steps": global_steps,
+            # weights versions the trajectory was generated with (read by the off-policy metrics)
+            "min_global_steps": weights_version,
+            "max_global_steps": weights_version,
+        }
+        return field, tag
 
-        from omegaconf import OmegaConf
-        from verl.utils.tracking import Tracking
 
-        warm_up_process(self.config)
+class AjetSwarmReplayBuffer(ReplayBuffer):
+    """Take-all sampler for swarm mode.
 
-        verl_tracker = Tracking(
-            project_name=self.config.trainer.project_name,
-            experiment_name=self.config.trainer.experiment_name,
-            default_backend=self.config.trainer.logger,
-            config=OmegaConf.to_container(self.config, resolve=True),
-        )
+    Swarm rollouts return a variable number of task groups per step, whereas the built-in sampler
+    waits for exactly ``train_batch_size`` groups. This sampler trains on every terminal group,
+    which is what the V0 AgentJet trainer did with ``discard_original_batch=True``.
+    """
 
-        self.global_steps = 0
-        self.gen_steps = 0
+    def sample(self, global_steps: int, partition_id: str, batch_size: int) -> tuple[KVBatchMeta, dict]:
+        last_debug_time = time.time()
+        while True:
+            self._sync_metadata_from_transfer_queue()
+            inflight = self.pending_keys[partition_id] | self.running_keys[partition_id]
+            terminal = self.finished_keys[partition_id] | self.failure_keys[partition_id]
+            if terminal and not inflight:
+                break
+            last_debug_time = self._wait_for_next_poll(partition_id, last_debug_time)
 
-        # load checkpoint and update weights before doing anything
-        self._load_checkpoint()
-        self.checkpoint_manager.update_weights(self.global_steps)
+        prompt_global_steps = self.prompt_global_steps[partition_id]
+        selected = sorted(terminal, key=lambda uid: prompt_global_steps.get(uid, 0))
+        return self._materialize_batch(partition_id, selected, dict(self.partitions[partition_id])), {}
 
-        current_epoch = self.global_steps // len(self.train_dataloader)
 
-        if version.parse(verl.__version__) >= version.parse("0.8.0"):
-            from verl.utils.skip.skip_manager import SkipManager
+# #######################################
+# Trainer
+# #######################################
 
-            SkipManager.init(self.config)
 
+class AjetPPOTrainer(PPOTrainerSync):
+    """verl V1 synchronous PPO trainer driven by the AgentJet rollout."""
+
+    def __init__(self, config):
+        trainer_mode = config.trainer.v1.trainer_mode
+        if trainer_mode != "sync":
+            raise ValueError(
+                f"AgentJet supports trainer.v1.trainer_mode=sync only, got {trainer_mode!r}: "
+                "the AgentJet rollout returns a whole batch at once, so async modes cannot overlap it."
+            )
         # [oc] swarm_mode is not compatible with `val_before_train` and `val_only`
-        assert not (self.config.ajet.enable_swarm_mode and (self.config.ajet.trainer_common.val_before_train or self.config.ajet.trainer_common.val_only)), \
-            "swarm_mode is not compatible with `val_before_train` and `val_only`"
+        assert not (
+            config.ajet.enable_swarm_mode
+            and (config.ajet.trainer_common.val_before_train or config.ajet.trainer_common.val_only)
+        ), "swarm_mode is not compatible with `val_before_train` and `val_only`"
+        adv_estimator = config.algorithm.adv_estimator
+        if adv_estimator in _UNSUPPORTED_ADV_ESTIMATORS:
+            raise NotImplementedError(f"algorithm.adv_estimator={adv_estimator} is not supported by the AgentJet V1 trainer.")
+        super().__init__(config=config)
 
-        # perform validation before training
-        # currently, we only support validation using the reward_function.
-        if self.config.ajet.trainer_common.val_before_train and not self.config.ajet.enable_swarm_mode:
-            val_metrics = self._validate()
-            assert val_metrics, f"{val_metrics=}"
-            pprint(f"Initial validation metrics: {val_metrics}")
-            verl_tracker.log(data=val_metrics, step=self.global_steps)
-            val_print_to_markdown_file_path = self.config.ajet.trainer_common.val_print_to_markdown_file_path
-            if val_print_to_markdown_file_path:
-                os.makedirs(os.path.dirname(val_print_to_markdown_file_path), exist_ok=True)
-                with open(val_print_to_markdown_file_path, mode="a+", encoding="utf-8") as f:
-                    f.write(str(val_metrics))
-                    f.write('\n')
-            if self.config.ajet.trainer_common.val_only:
-                return
+    @property
+    def parallel_env(self) -> VerlRolloutManager:
+        return self.agent_loop_manager.parallel_env
 
-        if version.parse(verl.__version__) < version.parse("0.8.0") and self.config.actor_rollout_ref.rollout.get("skip_rollout", False):
-            from verl.utils.rollout_skip import \
-                RolloutSkip  # pylint: disable=import-outside-toplevel, no-name-in-module
+    def fit(self, agent_loop_manager: AjetAgentLoopManager):
+        agent_loop_manager.steps_per_epoch = self.steps_per_epoch
+        super().fit(agent_loop_manager)
 
-            rollout_skip = RolloutSkip(self.config, self.async_rollout_manager)
-            rollout_skip.wrap_generate_sequences()
+    # ------------------------------ data ------------------------------
 
-        # add tqdm
-        progress_bar = tqdm(total=self.total_training_steps, initial=self.global_steps, desc="Training Progress")
-
-        # we start from step 1
-        self.global_steps += 1
-        self.gen_steps += 1
-        last_val_metrics = None
-        self.max_steps_duration = 0
-
-        prev_step_profile = False
-        curr_step_profile = (
-            self.global_steps in self.config.global_profiler.steps
-            if self.config.global_profiler.steps is not None
-            else False
+    def _build_replay_buffer(self) -> ReplayBuffer:
+        if not self.config.ajet.enable_swarm_mode:
+            return super()._build_replay_buffer()
+        filter_groups = self.config.algorithm.get("filter_groups", None)
+        if filter_groups is not None and filter_groups.get("enable", False):
+            raise NotImplementedError("algorithm.filter_groups is not supported together with ajet.enable_swarm_mode.")
+        sampler_config = self.config.trainer.v1.sampler
+        return AjetSwarmReplayBuffer(
+            trainer_mode=self.trainer_mode,
+            trainer_config=self.config.trainer.v1.get(self.trainer_mode, {}),
+            max_off_policy_threshold=sampler_config.max_off_policy_threshold,
+            max_off_policy_strategy=sampler_config.max_off_policy_strategy,
+            sampler_kwargs=sampler_config.sampler_kwargs,
+            poll_interval=float(sampler_config.get("poll_interval", 2.0)),
+            refill_fn=self._add_prompts_to_generate,
         )
-        next_step_profile = False
 
-        timing_raw = defaultdict(float)
-        batch = None
-        num_prompt_in_batch = 0
-        num_gen_batches = 0
-
-        for epoch in range(current_epoch, self.config.trainer.total_epochs):
-            for batch_dict in self.train_dataloader:
-                if hasattr(self.actor_rollout_wg, "async_calls_finalize_fn_exec"):
-                    self.actor_rollout_wg.async_calls_finalize_fn_exec(blocking=False)
-
-                metrics = {}
-                timing_raw = {}
-
-                with marked_timer("start_profile", timing_raw):
-                    self._start_profiling(
-                        not prev_step_profile and curr_step_profile
-                        if self.config.global_profiler.profile_continuous_steps
-                        else curr_step_profile
-                    )
-
-                batch_dict["index"] = torch.tensor(
-                    [i for i in range(len(batch_dict["task_id"]))], dtype=torch.long,
-                )
-
-                new_batch: DataProto = DataProto.from_single_dict(batch_dict)
-
-                # add uid to batch
-                new_batch.non_tensor_batch["uid"] = np.array([str(uuid.uuid4()) for _ in range(len(new_batch.batch))], dtype=object)
-
-                # # pop those keys for generation
-                batch_keys_to_pop = ["index"]
-                non_tensor_batch_keys_to_pop = [
-                    "task_id",
-                    "main_query",
-                    "env_type",
-                    "metadata",
-                    "init_messages",
-                ]
-                gen_batch = new_batch.pop(batch_keys=batch_keys_to_pop, non_tensor_batch_keys=non_tensor_batch_keys_to_pop)
-                gen_batch = self._get_gen_batch(gen_batch)
-
-                # pass global_steps to trace
-                gen_batch.meta_info["global_steps"] = self.global_steps
-
-                is_last_step = self.global_steps >= self.total_training_steps
-                with marked_timer("step", timing_raw):
-                    # generate a batch
-                    logger.info("rollout step begin")
-                    with marked_timer("gen", timing_raw, color="red"):
-                        # assert self.async_rollout_mode
-                        self._update_interchange_server_status_flag("ENGINE.ROLLING")
-                        if curr_step_profile:
-                            self.async_rollout_manager.start_profile()
-                        tasks: List[Task] = [
-                            dict_to_ajet_task(dict(
-                                task_id=gen_batch.non_tensor_batch["task_id"][i],
-                                main_query=gen_batch.non_tensor_batch["main_query"][i],
-                                env_type=gen_batch.non_tensor_batch["env_type"][i],
-                                metadata=gen_batch.non_tensor_batch["metadata"][i],
-                                init_messages=gen_batch.non_tensor_batch["init_messages"][i],
-                            ))
-                            for i in range(len(gen_batch))
-                        ]
-                        logger.info(str([gen_batch.non_tensor_batch["task_id"][i] for i in range(len(gen_batch))]))
-                        logger.info("start batch rollout")
-                        self.parallel_env.current_global_steps = self.global_steps
-                        # rollout stage begin ✨✨✨✨✨✨✨✨✨✨✨✨✨✨✨✨✨✨✨✨✨
-                        context_tracker_arr: List[SingleAgentContextTracker] = self.parallel_env.rollout(tasks, mode="sample", epoch=f"train.{epoch}")
-
-                        # from ajet import bp; bp("BATCH")
-
-                        logger.info("end batch rollout")
-                        gen_batch_output = self.parallel_env.to_dataproto(context_tracker_arr)
-                        logger.info("end dataproto convertion")
-
-                        success_rate = [traj.reward_structure.success_rate for traj in context_tracker_arr]
-                        madness_rate = [traj.reward_structure.madness for traj in context_tracker_arr]
-                        # reward = [traj.reward_structure.raw_reward for traj in context_tracker_arr]
-                        llm_call_cnt = [traj.llm_call_cnt for traj in context_tracker_arr]
-                        metrics.update(
-                            {
-                                "critic/llm_call_cnt": np.mean(llm_call_cnt),
-                                "critic/madness_rate": np.mean(madness_rate),
-                                "critic/success_rate": np.mean(success_rate),
-                                "critic/real_success_rate": np.mean(context_tracker_arr[0].current_batch_success_rate),
-                                "critic/real_reward": np.mean(context_tracker_arr[0].current_batch_reward),
-                            }
-                        )
-                        save_trajectory_as_json_file(context_tracker_arr, self.global_steps, self.config, prefix="train")
-                        update_metrics(context_tracker_arr, metrics, prefix="train_")
-                        if self.config.ajet.execute_test:  # apply a test probe
-                            from swanlab.data.run.main import \
-                                get_run  # pylint: disable=import-outside-toplevel, no-name-in-module  # noqa
-
-                            from ajet.utils.testing_utils import \
-                                _test_if_test_mode  # pylint: disable=import-outside-toplevel
-
-                            run_info = get_run().public.json()  # type: ignore
-                            data = {
-                                "step": self.global_steps,
-                                "reward_for_test_robot": metrics["critic/real_reward"],
-                                "data_dashboard_url": run_info["cloud"]["experiment_url"],
-                            }
-                            _test_if_test_mode(key="reward_probe", value=data, config=self.config)
-
-                        logger.info(f"gen_batch_output.info batch.keys={gen_batch_output.batch.keys()}")
-                        logger.info(f"gen_batch_output.info non_tensor_batch.keys={gen_batch_output.non_tensor_batch.keys()}")
-                        self._update_interchange_server_status_flag("ENGINE.WEIGHT_SYNCING")
-                        if curr_step_profile:
-                            self.async_rollout_manager.stop_profile()
-                    logger.info("rollout step end")
-
-                    new_batch.non_tensor_batch["uid"] = np.array([str(uuid.uuid4()) for _ in range(len(new_batch.batch))], dtype=object,)
-                    discard_original_batch = self.config.ajet.enable_swarm_mode
-                    new_batch = union_gen_batch_via_task_id(tasks, new_batch, gen_batch_output, discard_original_batch)
-
-                    new_batch.batch["response_mask"] = compute_response_mask(new_batch)
-                    new_batch.meta_info["temperature"] = self.config.actor_rollout_ref.rollout.temperature
-
-                    num_gen_batches += 1
-
-                    if "response_mask" not in new_batch.batch.keys():
-                        new_batch.batch["response_mask"] = compute_response_mask(new_batch)
-
-                    if self.config.algorithm.adv_estimator == AdvantageEstimator.REMAX:
-                        with marked_timer("gen_max", timing_raw, color="purple"):
-                            gen_baseline_batch = deepcopy(new_batch)
-                            gen_baseline_batch.meta_info["do_sample"] = False
-                            if curr_step_profile:
-                                self.async_rollout_manager.start_profile()
-                            gen_baseline_output = self.async_rollout_manager.generate_sequences(gen_baseline_batch)
-                            if curr_step_profile:
-                                self.async_rollout_manager.stop_profile()
-                            new_batch = new_batch.union(gen_baseline_output)
-                            # compute reward model score on batch
-                            rm_scores = None
-                            if self.use_rm and "rm_scores" not in new_batch.batch.keys():
-                                batch_reward = self._compute_reward_colocate(batch)
-                                new_batch = new_batch.union(batch_reward)
-
-                                # Compute or extract reward for REMAX baseline
-                                reward_baseline_tensor = new_batch.batch["rm_scores"].sum(dim=-1)
-                            else:
-                                reward_baseline_tensor, _ = compute_reward(batch)
-
-                            keys_to_pop = set(gen_baseline_output.batch.keys())
-                            if rm_scores is not None:
-                                keys_to_pop.update(rm_scores.batch.keys())
-                            new_batch.pop(batch_keys=list(keys_to_pop))
-
-                            new_batch.batch["reward_baselines"] = reward_baseline_tensor
-
-                            del rm_scores, gen_baseline_batch, gen_baseline_output
-
-                    with marked_timer("reward", timing_raw, color="yellow"):
-                        # compute reward model score
-                        if self.use_rm and "rm_scores" not in new_batch.batch.keys():
-                            batch_reward = self._compute_reward_colocate(new_batch)
-                            new_batch = new_batch.union(batch_reward)
-
-                            # extract reward_tensor and reward_extra_infos_dict for training
-                            reward_tensor, reward_extra_infos_dict = extract_reward(new_batch)
-                        else:
-                            reward_tensor, reward_extra_infos_dict = compute_reward(new_batch)
-
-                        # self_distillation_data = self._maybe_build_self_distillation_batch(
-                        #     new_batch,
-                        #     reward_tensor,
-                        #     reward_extra_infos_dict,
-                        # )
-                        # if self_distillation_data is not None:
-                        #     self_distillation_batch, self_distillation_metrics = self_distillation_data
-                        #     new_batch = new_batch.union(self_distillation_batch)
-                        #     metrics.update(self_distillation_metrics)
-
-                        new_batch.batch["token_level_scores"] = reward_tensor
-
-                        if reward_extra_infos_dict:
-                            new_batch.non_tensor_batch.update({k: np.array(v) for k, v in reward_extra_infos_dict.items()})
-
-                    if self.config.algorithm.filter_groups.enable:
-                        # we skip to the next generation batch
-                        metric_name = self.config.algorithm.filter_groups.metric
-                        if metric_name == "seq_final_reward":
-                            # Turn to numpy for easier filtering
-                            new_batch.non_tensor_batch["seq_final_reward"] = new_batch.batch["token_level_scores"].sum(dim=-1).numpy()
-                        elif metric_name == "seq_reward":
-                            new_batch.non_tensor_batch["seq_reward"] = new_batch.batch["token_level_scores"].sum(dim=-1).numpy()
-
-                        # Collect the sequence reward for each trajectory
-                        prompt_uid2metric_vals = defaultdict(list)
-                        for uid, metric_val in zip(new_batch.non_tensor_batch["uid"], new_batch.non_tensor_batch[metric_name], strict=True):
-                            prompt_uid2metric_vals[uid].append(metric_val)
-
-                        prompt_uid2metric_std = {}
-                        for prompt_uid, metric_vals in prompt_uid2metric_vals.items():
-                            prompt_uid2metric_std[prompt_uid] = np.std(metric_vals)
-
-                        kept_prompt_uids = [uid for uid, std in prompt_uid2metric_std.items() if std > 0 or len(prompt_uid2metric_vals[uid]) == 1]
-                        num_prompt_in_batch += len(kept_prompt_uids)
-
-                        kept_traj_idxs = []
-                        for idx, traj_from_prompt_uid in enumerate(new_batch.non_tensor_batch["uid"]):
-                            if traj_from_prompt_uid in kept_prompt_uids:
-                                kept_traj_idxs.append(idx)
-
-                        new_batch = new_batch[kept_traj_idxs]
-                        batch = new_batch if batch is None else DataProto.concat([batch, new_batch])
-
-                        prompt_bsz = self.config.data.train_batch_size
-                        if num_prompt_in_batch < prompt_bsz:
-                            print(f"{num_prompt_in_batch=} < {prompt_bsz=}")
-                            max_num_gen_batches = self.config.algorithm.filter_groups.max_num_gen_batches
-                            if max_num_gen_batches <= 0 or num_gen_batches < max_num_gen_batches:
-                                print(f"{num_gen_batches=}. Keep generating...")
-                                self.gen_steps += 1
-                                is_last_step = self.global_steps >= self.total_training_steps
-                                continue
-                            raise ValueError(
-                                f"{num_gen_batches=} >= {max_num_gen_batches=}.  Generated too many. Please check if your data are too difficult."
-                                " You could also try set max_num_gen_batches=0 to enable endless trials."
-                            )
-                        # Align the batch
-                        traj_bsz = self.config.data.train_batch_size * self.config.actor_rollout_ref.rollout.n
-                        batch = batch[:traj_bsz]
-                    else:
-                        traj_bsz = self.config.data.train_batch_size * self.config.actor_rollout_ref.rollout.n
-                        batch = new_batch[:traj_bsz]
-
-                    self.checkpoint_manager.sleep_replicas()
-
-                    # Balance the number of valid tokens across DP ranks.
-                    # NOTE: This usually changes the order of data in the `batch`,
-                    # which won't affect the advantage calculation (since it's based on uid),
-                    # but might affect the loss calculation (due to the change of mini-batching).
-                    # TODO: Decouple the DP balancing and mini-batching.
-                    if self.config.trainer.balance_batch:
-                        self._balance_batch(batch, metrics=metrics)
-
-                    # compute global_valid tokens
-                    batch.meta_info["global_token_num"] = torch.sum(batch.batch["attention_mask"], dim=-1).tolist()
-
-                    # recompute old_log_probs
-                    # Operating Mode Selection:
-                    # - Bypass mode: Sets old_log_probs = rollout_log_probs (2 policies: π_rollout, π_θ)
-                    # - Decoupled mode: Recomputes old_log_probs as proximal anchor (3 policies: π_rollout, π_old, π_θ)
-                    #   Note: π_old computed once per data batch, serves as stable reference during mini-batch updates
-                    rollout_corr_config = self.config.algorithm.get("rollout_correction", None)
-                    bypass_recomputing_logprobs = rollout_corr_config and rollout_corr_config.get("bypass_mode", False)
-                    if bypass_recomputing_logprobs:  # Use `rollout_log_probs`
-                        if "rollout_log_probs" not in batch.batch:
-                            raise ValueError(
-                                "bypass_mode=True requires rollout_log_probs in batch. "
-                                "Ensure rollout worker is configured to calculate_log_probs=true."
-                            )
-
-                        # Use rollout log probs as old log probs (zero-cost substitution)
-                        batch.batch["old_log_probs"] = batch.batch["rollout_log_probs"]
-                    else:  # Recompute old_log_probs
-                        with marked_timer("old_log_prob", timing_raw, color="blue"):
-                            old_log_prob, old_log_prob_mfu = self._compute_old_log_prob(batch)
-                            entropys = old_log_prob.batch["entropys"]
-                            response_masks = batch.batch["response_mask"]
-                            actor_config = self.config.actor_rollout_ref.actor
-                            entropy_agg = agg_loss(
-                                loss_mat=entropys,
-                                loss_mask=response_masks,
-                                loss_agg_mode=actor_config.loss_agg_mode,
-                                loss_scale_factor=actor_config.loss_scale_factor,
-                            )
-                            old_log_prob_metrics = {
-                                "actor/entropy": entropy_agg.detach().item(),
-                                "perf/mfu/actor_infer": old_log_prob_mfu,
-                            }
-                            metrics.update(old_log_prob_metrics)
-                            old_log_prob.batch.pop("entropys")
-                            if "routed_experts" in batch.batch and "routed_experts" in old_log_prob.batch:
-                                raise ValueError(
-                                    "Detected conflicting router replay configuration: "
-                                    "router_replay.mode='R2' and enable_rollout_routing_replay=True "
-                                    "cannot be enabled simultaneously. "
-                                    "The enable_rollout_routing_replay option is only used in R3 mode; "
-                                    "it should not be set when using R2 mode."
-                                )
-                            batch = batch.union(old_log_prob)
-                            if "rollout_log_probs" in batch.batch.keys():
-                                # TODO: we may want to add diff of probs too.
-                                from verl.utils.debug.metrics import \
-                                    calculate_debug_metrics  # pylint: disable=import-outside-toplevel
-
-                                metrics.update(calculate_debug_metrics(batch))
-
-                    assert "old_log_probs" in batch.batch, f'"old_log_prob" not in {batch.batch.keys()=}'
-
-                    if self.use_reference_policy:
-                        # compute reference log_prob
-                        with marked_timer(str(Role.RefPolicy), timing_raw, color="olive"):
-                            ref_log_prob = self._compute_ref_log_prob(batch)
-                            batch = batch.union(ref_log_prob)
-
-                    # compute values
-                    if self.use_critic:
-                        with marked_timer("values", timing_raw, color="cyan"):
-                            values = self._compute_values(batch)
-                            batch = batch.union(values)
-
-                    with marked_timer("adv", timing_raw, color="brown"):
-
-                        from ajet import bp; bp("KL")  # pylint: disable=no-name-in-module, import-outside-toplevel # noqa
-                        # compute rewards. apply_kl_penalty if available
-                        if self.config.algorithm.use_kl_in_reward:
-                            batch, kl_metrics = apply_kl_penalty(
-                                batch, kl_ctrl=self.kl_ctrl_in_reward, kl_penalty=self.config.algorithm.kl_penalty,
-                            )
-                            metrics.update(kl_metrics)
-                        else:
-                            batch.batch["token_level_rewards"] = batch.batch["token_level_scores"]
-
-                        # Compute rollout correction: IS weights, rejection sampling, and metrics
-                        # Only runs in decoupled mode (computes once per batch using stable π_old)
-                        # In bypass mode, this is skipped - actor computes metrics from evolving π_θ vs π_rollout
-                        if rollout_corr_config is not None and "rollout_log_probs" in batch.batch and not bypass_recomputing_logprobs:  # Only in decoupled mode
-                            from verl.trainer.ppo.rollout_corr_helper import \
-                                compute_rollout_correction_and_add_to_batch  # pylint: disable=import-outside-toplevel
-
-                            # Compute IS weights, apply rejection sampling, compute metrics
-                            batch, is_metrics = compute_rollout_correction_and_add_to_batch(batch, rollout_corr_config)
-                            # IS and off-policy metrics already have rollout_corr/ prefix
-                            metrics.update(is_metrics)
-
-                        # compute advantages, executed on the driver process
-                        norm_adv_by_std_in_grpo = bool(self.config.algorithm.get("norm_adv_by_std_in_grpo", True))  # GRPO adv normalization factor
-
-                        # [AJET] episode-scope advantage baseline (disabled by default)
-                        advantage_estimation_episode_level = bool(self.config.ajet.trainer_common.get("advantage_estimation_episode_level", False))
-
-                        batch = compute_advantage(
-                            batch,
-                            adv_estimator=self.config.algorithm.adv_estimator,
-                            gamma=self.config.algorithm.gamma,
-                            lam=self.config.algorithm.lam,
-                            num_repeat=self.config.ajet.rollout.num_repeat,
-                            norm_adv_by_std_in_grpo=norm_adv_by_std_in_grpo,
-                            config=self.config.algorithm,
-                            advantage_estimation_episode_level=advantage_estimation_episode_level,
-                        )
-
-                        # [AJET] per-sample loss weight that makes every episode
-                        # contribute equally to the policy-gradient update
-                        # (disabled by default). Consumed in
-                        # AjetDataParallelPPOActor.update_policy.
-                        if bool(self.config.ajet.trainer_common.get("loss_weight_normalization_episode_level", False)):
-                            if "episode_uuids" not in batch.non_tensor_batch:
-                                raise KeyError("loss_weight_normalization_episode_level is enabled but non_tensor_batch['episode_uuids'] is missing; cannot identify same-episode samples.")
-                            batch.batch["loss_weight"] = compute_episode_level_loss_weight(batch)
-
-                    # update critic
-                    if self.use_critic:
-                        with marked_timer("update_critic", timing_raw, color="pink"):
-                            critic_output = self._update_critic(batch)
-                        critic_output_metrics = reduce_metrics(critic_output.meta_info["metrics"])
-                        metrics.update(critic_output_metrics)
-
-                    # implement critic warmup
-                    if self.config.trainer.critic_warmup <= self.global_steps:
-                        # update actor ✨✨✨✨✨✨✨✨✨✨✨✨✨✨✨✨✨✨✨✨✨
-                        with marked_timer("update_actor", timing_raw, color="red"):
-                            actor_output = self._update_actor(batch)
-
-                        # Check if the ESI (Elastic Server Instance)/training plan is close to expiration.
-                        esi_close_to_expiration = should_save_ckpt_esi(
-                            max_steps_duration=self.max_steps_duration,
-                            redundant_time=self.config.trainer.esi_redundant_time,
-                        )
-                        # Check if the conditions for saving a checkpoint are met.
-                        # The conditions include a mandatory condition (1) and
-                        # one of the following optional conditions (2/3/4):
-                        # 1. The save frequency is set to a positive value.
-                        # 2. It's the last training step.
-                        # 3. The current step number is a multiple of the save frequency.
-                        # 4. The ESI(Elastic Server Instance)/training plan is close to expiration.
-                        if self.config.trainer.save_freq > 0 and (
-                            is_last_step or self.global_steps % self.config.trainer.save_freq == 0 or esi_close_to_expiration
-                        ):
-                            if esi_close_to_expiration:
-                                print("Force saving checkpoint: ESI instance expiration approaching.")
-                            with marked_timer("save_checkpoint", timing_raw, color="green"):
-                                self._save_checkpoint()
-
-                        # update weights from trainer to rollout
-                        with marked_timer("update_weights", timing_raw, color="red"):
-                            self.checkpoint_manager.update_weights(self.global_steps)
-
-                        actor_output_metrics = reduce_metrics(actor_output.meta_info["metrics"])
-                        metrics.update(actor_output_metrics)
-
-                    # Log rollout generations if enabled
-                    rollout_data_dir = self.config.trainer.get("rollout_data_dir", None)
-                    if rollout_data_dir:
-                        self._log_rollout_data(batch, reward_extra_infos_dict, timing_raw, rollout_data_dir)
-
-                # validate
-                if (
-                    self.config.trainer.test_freq > 0 and (is_last_step or self.global_steps % self.config.trainer.test_freq == 0) and (not self.config.ajet.enable_swarm_mode)
-                ):
-                    with marked_timer("testing", timing_raw, color="green"):
-                        val_metrics: dict = self._validate()
-                        if is_last_step:
-                            last_val_metrics = val_metrics
-                    metrics.update(val_metrics)
-                    val_print_to_markdown_file_path = self.config.ajet.trainer_common.val_print_to_markdown_file_path
-                    if val_print_to_markdown_file_path:
-                        os.makedirs(os.path.dirname(val_print_to_markdown_file_path), exist_ok=True)
-                        with open(val_print_to_markdown_file_path, mode="a+", encoding="utf-8") as f:
-                            f.write(str(val_metrics))
-                            f.write('\n')
-
-                with marked_timer("stop_profile", timing_raw):
-                    next_step_profile = (
-                        self.global_steps + 1 in self.config.global_profiler.steps
-                        if self.config.global_profiler.steps is not None
-                        else False
-                    )
-                    self._stop_profiling(
-                        curr_step_profile and not next_step_profile
-                        if self.config.global_profiler.profile_continuous_steps
-                        else curr_step_profile
-                    )
-                    prev_step_profile = curr_step_profile
-                    curr_step_profile = next_step_profile
-
-                steps_duration = timing_raw["step"]
-                self.max_steps_duration = max(self.max_steps_duration, steps_duration)
-
-                # training metrics
-                metrics.update(
-                    {
-                        "training/global_step": self.global_steps,
-                        "training/epoch": epoch,
-                    }
-                )
-                # collect metrics
-                metrics.update(compute_data_metrics(batch=batch, use_critic=self.use_critic))
-                # GDPO per-component reward metrics
-                gdpo_reward_keys = self.config.algorithm.get("gdpo_reward_keys", None)
-                if gdpo_reward_keys and self.config.algorithm.adv_estimator in ("gdpo", AdvantageEstimator.GDPO):
-                    for key in gdpo_reward_keys:
-                        if key in batch.non_tensor_batch:
-                            vals = np.asarray(batch.non_tensor_batch[key], dtype=np.float32)
-                            metrics[f"gdpo/{key}/mean"] = float(np.mean(vals))
-                            metrics[f"gdpo/{key}/std"] = float(np.std(vals))
-                            metrics[f"gdpo/{key}/max"] = float(np.max(vals))
-                            metrics[f"gdpo/{key}/min"] = float(np.min(vals))
-                metrics.update(compute_timing_metrics(batch=batch, timing_raw=timing_raw))
-                # TODO: implement actual tflpo and theoretical tflpo
-                n_gpus = self.resource_pool_manager.get_n_gpus()
-                metrics.update(compute_throughout_metrics(batch=batch, timing_raw=timing_raw, n_gpus=n_gpus))
-                # compute variance proxy metrics
-                gradient_norm = metrics.get("actor/grad_norm", None)
-                metrics.update(compute_variance_proxy_metrics(batch=batch, gradient_norm=gradient_norm))
-                # Note: mismatch metrics (KL, PPL, etc.) are collected at line 1179 after advantage computation
-
-                # # this is experimental and may be changed/removed in the future in favor of a general-purpose one
-                # if isinstance(self.train_dataloader.sampler, AbstractCurriculumSampler):
-                #     self.train_dataloader.sampler.update(batch=batch)
-
-                metrics["train/num_gen_batches"] = num_gen_batches
-                batch = None
-                num_prompt_in_batch = 0
-                num_gen_batches = 0
-
-                verl_tracker.log(data=metrics, step=self.global_steps)
-                train_print_to_markdown_file_path = self.config.ajet.trainer_common.train_print_to_markdown_file_path
-                if train_print_to_markdown_file_path:
-                    os.makedirs(os.path.dirname(train_print_to_markdown_file_path), exist_ok=True)
-                    with open(train_print_to_markdown_file_path, mode="a+", encoding="utf-8") as f:
-                        f.write(str(metrics))
-                        f.write('\n')
-                progress_bar.update(1)
-                self.global_steps += 1
-                self.gen_steps += 1
-
-                if (
-                    hasattr(self.config.actor_rollout_ref.actor, "profiler") and self.config.actor_rollout_ref.actor.profiler.tool == "torch_memory"
-                ):
-                    self.actor_rollout_wg.dump_memory_snapshot(
-                        tag=f"post_update_step{self.global_steps}", sub_dir=f"step{self.global_steps}"
-                    )
-
-                if is_last_step:
-                    if hasattr(self.actor_rollout_wg, "async_calls_finalize_fn_exec"):
-                        self.actor_rollout_wg.async_calls_finalize_fn_exec(blocking=True)
-                    pprint(f"Final validation metrics: {last_val_metrics}")
-                    progress_bar.close()
-                    return
-
-    # #######################################
-    # Validate
-    # #######################################
-    def _validate(self, merged: bool = False):
-        data_source_lst = []
-
-        # Lists to collect samples for the table
-        sample_inputs = []
-        sample_outputs = []
-        sample_gts = []
-        sample_scores = []
-        sample_turns = []
-        sample_uids = []
-
-        for test_data in self.val_dataloader:
-            test_data["index"] = torch.tensor([i for i in range(len(test_data["task_id"]))], dtype=torch.long)
-            test_batch = DataProto.from_single_dict(test_data)
-
-            # repeat test batch
-            test_batch = test_batch.repeat(
-                repeat_times=self.config.actor_rollout_ref.rollout.val_kwargs.n, interleave=True
+    def _init_builtin_dataloaders(self):
+        """AgentJet tasks (``RouterTaskReader``) instead of verl's parquet ``RLHFDataset``."""
+        task_reader = RouterTaskReader(self.config.ajet.task_reader.type, self.config.ajet.task_reader)
+        self.train_dataset = task_to_standard_dataset(task_reader.generate_training_tasks)
+        gen_batch_size = resolve_gen_batch_size(self.config, self.trainer_mode)
+        self.train_dataloader = StatefulDataLoader(
+            dataset=self.train_dataset,
+            batch_size=gen_batch_size,
+            num_workers=self.config.data["dataloader_num_workers"],
+            drop_last=True,
+            collate_fn=collate_fn,
+            sampler=create_rl_sampler(self.config.data, self.train_dataset),
+        )
+        self.train_dataloader_it = None
+        # Validation tasks are read by `get_val_dataset`, not through a dataloader.
+        self.val_dataset = None
+        self.val_dataloader = None
+        self.steps_per_epoch = len(self.train_dataset) // self.config.data.train_batch_size
+        logger.info(f"train dataloader initialized, train dataset size: {len(self.train_dataset)}")
+
+    def _fetch_one_gen_batch(self) -> TensorDict:
+        """Same as the base class, but AgentJet rows have ``task_id`` instead of ``raw_prompt``."""
+        if self.train_dataloader_it is None:
+            self.train_dataloader_it = iter(self.train_dataloader)
+        try:
+            batch_dict = next(self.train_dataloader_it)
+        except StopIteration:
+            self.train_dataloader_it = iter(self.train_dataloader)
+            batch_dict = next(self.train_dataloader_it)
+        # uuid4().hex: TQ keys are split on "_", so the uid itself must not contain one.
+        batch_dict["uid"] = np.array([uuid.uuid4().hex for _ in range(len(batch_dict["task_id"]))], dtype=object)
+        return tu.get_tensordict(batch_dict)
+
+    # ------------------------------ step ------------------------------
+
+    def step(self, metrics: dict, timing_raw: dict) -> KVBatchMeta:
+        batch = super().step(metrics, timing_raw)
+        # rollouts run inside prepare_step and, for DAPO refills, inside replay_buffer.sample
+        metrics.update(self.agent_loop_manager.pop_metrics())
+        self._apply_test_probe(metrics)
+        return batch
+
+    def _apply_test_probe(self, metrics: dict):
+        if not self.config.ajet.execute_test:
+            return
+        from swanlab.data.run.main import \
+            get_run  # pylint: disable=import-outside-toplevel, no-name-in-module  # noqa
+
+        from ajet.utils.testing_utils import \
+            _test_if_test_mode  # pylint: disable=import-outside-toplevel
+
+        run_info = get_run().public.json()  # type: ignore
+        data = {
+            "step": self.global_steps,
+            "reward_for_test_robot": metrics["critic/real_reward"],
+            "data_dashboard_url": run_info["cloud"]["experiment_url"],
+        }
+        _test_if_test_mode(key="reward_probe", value=data, config=self.config)
+
+    def _compute_advantage(self, batch: KVBatchMeta, metrics: dict) -> KVBatchMeta:
+        """Base V1 advantage stage, with AgentJet's GRPO variants and episode-level loss weight.
+
+        Differences to ``PPOTrainer._compute_advantage``:
+        - GRPO uses every sample's own reward against its task baseline (AgentJet semantics),
+          not only the last output of each session; optionally with an episode-scope baseline.
+        - ``loss_weight_normalization_episode_level`` is folded into ``rollout_is_weights``, which
+          ``ppo_loss`` multiplies into the per-token policy-gradient loss.
+        """
+        trainer_common = self.config.ajet.trainer_common
+        episode_level_adv = bool(trainer_common.get("advantage_estimation_episode_level", False))
+        episode_level_loss_weight = bool(trainer_common.get("loss_weight_normalization_episode_level", False))
+
+        fields = ["response_mask", "rm_scores", "rollout_log_probs", "old_log_probs"]
+        if self.use_reference_policy:
+            fields.append("ref_log_prob")
+        if self.use_critic:
+            fields.append("values")
+        data = tq.kv_batch_get(keys=batch.keys, partition_id=batch.partition_id, select_fields=fields)
+
+        response_mask = data["response_mask"]  # nested, defines each row's response length
+        data = DataProto(batch=data.to_padded_tensor())
+        data.batch["token_level_scores"] = data.batch["rm_scores"]
+        uids, episode_ids = zip(*(split_trajectory_key(key) for key in batch.keys))
+        data.non_tensor_batch["uid"] = np.array(uids, dtype=object)
+        data.non_tensor_batch["episode_uuids"] = np.array(episode_ids, dtype=object)
+
+        # 1. apply kl penalty to rewards
+        if self.config.algorithm.use_kl_in_reward:
+            data, kl_metrics = apply_kl_penalty(
+                data, kl_ctrl=self.kl_ctrl_in_reward, kl_penalty=self.config.algorithm.kl_penalty
             )
+            metrics.update(kl_metrics)
+        else:
+            data.batch["token_level_rewards"] = data.batch["token_level_scores"]
 
-            ground_truths = [
-                item.non_tensor_batch.get("reward_model", {}).get("ground_truth", None) for item in test_batch
-            ]
-            sample_gts.extend(ground_truths)
+        # 2. rollout correction: IS weights, rejection sampling, and metrics (decoupled mode only)
+        rollout_corr_config = self.config.algorithm.get("rollout_correction", None)
+        bypass_recomputing_logprobs = rollout_corr_config and rollout_corr_config.get("bypass_mode", False)
+        rollout_correction = (
+            rollout_corr_config is not None and "rollout_log_probs" in data.batch and not bypass_recomputing_logprobs
+        )
+        if rollout_correction:
+            data, is_metrics = compute_rollout_correction_and_add_to_batch(data, rollout_corr_config)
+            metrics.update(is_metrics)
 
-            batch_keys_to_pop = ["index"]
-            non_tensor_batch_keys_to_pop = [
-                "task_id", "main_query", "env_type", "metadata",
-                "init_messages",
-            ]
-            if "extras" in test_batch.non_tensor_batch:
-                non_tensor_batch_keys_to_pop.append("extras")
-            test_gen_batch = test_batch.pop(
-                batch_keys=batch_keys_to_pop, non_tensor_batch_keys=non_tensor_batch_keys_to_pop,
-            )
+        # 3. compute advantages ([AJET] optional episode-scope GRPO baseline)
+        data = compute_advantage(
+            data,
+            adv_estimator=self.config.algorithm.adv_estimator,
+            gamma=self.config.algorithm.gamma,
+            lam=self.config.algorithm.lam,
+            num_repeat=self.config.actor_rollout_ref.rollout.n,
+            norm_adv_by_std_in_grpo=bool(self.config.algorithm.get("norm_adv_by_std_in_grpo", True)),
+            config=self.config.algorithm,
+            advantage_estimation_episode_level=episode_level_adv,
+        )
 
-            test_gen_batch = self._get_gen_batch(test_gen_batch)
-            test_gen_batch.meta_info = {
-                "eos_token_id": self.tokenizer.eos_token_id,
-                "pad_token_id": self.tokenizer.pad_token_id,
-                "recompute_log_prob": False,
-                "do_sample": self.config.ajet.rollout.val_kwargs.do_sample,
-                "validate": True,
-                "global_steps": self.global_steps,
-            }
-            logger.info(f"test_gen_batch meta info: {test_gen_batch.meta_info}")
+        # 4. [AJET] every episode contributes equally to the policy-gradient loss
+        if episode_level_loss_weight:
+            loss_weight = compute_episode_level_loss_weight(data)
+            is_weights = data.batch.get("rollout_is_weights", None)
+            data.batch["rollout_is_weights"] = loss_weight if is_weights is None else is_weights * loss_weight
 
-            main_val_dataset = self.get_val_dataset()
+        # 5. write nested results back to TransferQueue
+        out_fields = ["advantages", "returns"]
+        if self.config.algorithm.use_kl_in_reward:
+            out_fields.append("token_level_rewards")
+        if rollout_correction:
+            out_fields.append("response_mask")
+        if "rollout_is_weights" in data.batch.keys():
+            out_fields.append("rollout_is_weights")
+        output = TensorDict(
+            {name: response_to_nested(data.batch[name], response_mask) for name in out_fields},
+            batch_size=len(batch),
+        )
+        return tq.kv_batch_put(keys=batch.keys, partition_id=batch.partition_id, fields=output)
 
-            logger.info("Starting validate rollout")
-            context_tracker_arr, tasks, val_metrics = self._rollout_val_dataset(
-                target_dataset=main_val_dataset,
-                target_dataset_name="main_val_dataset",
-                mode="validate",
-                epoch="test.1",
-            )
-            logger.info("Completed validate rollout")
-            test_output_gen_batch = self.parallel_env.to_dataproto(context_tracker_arr)
-            self.checkpoint_manager.sleep_replicas()
+    def _compute_metrics(self, batch: KVBatchMeta, metrics, timing_raw, global_steps, epoch):
+        super()._compute_metrics(batch, metrics, timing_raw, global_steps=global_steps, epoch=epoch)
+        metrics["train/num_samples"] = sum(not tag.get("is_padding", False) for tag in batch.tags)
+        self._append_to_markdown(self.config.ajet.trainer_common.train_print_to_markdown_file_path, metrics)
 
-            # Store original inputs
-            input_ids = test_output_gen_batch.batch["prompts"]
-            # TODO: Can we keep special tokens except for padding tokens?
-            input_texts = [self.tokenizer.decode(ids, skip_special_tokens=True) for ids in input_ids]
-            sample_inputs.extend(input_texts)
+    @staticmethod
+    def _append_to_markdown(path: Optional[str], metrics: dict):
+        if not path:
+            return
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        with open(path, mode="a+", encoding="utf-8") as f:
+            f.write(str(metrics))
+            f.write("\n")
 
-            # Store generated outputs
-            output_ids = test_output_gen_batch.batch["responses"]
-            output_texts = [
-                self.tokenizer.decode(ids, skip_special_tokens=True) for ids in output_ids
-            ]
-            sample_outputs.extend(output_texts)
+    # ------------------------------ validation ------------------------------
 
-            test_batch.non_tensor_batch["uid"] = np.array(
-                [str(uuid.uuid4()) for _ in range(len(test_batch.batch))],
-                dtype=object,
-            )
-            tasks = tasks[: len(main_val_dataset)]
-            discard_original_batch = self.config.ajet.enable_swarm_mode
-            test_batch = union_gen_batch_via_task_id(tasks, test_batch, test_output_gen_batch, discard_original_batch)
-            # test_batch = test_batch.union(test_output_gen_batch)
-            test_batch.meta_info["validate"] = True
+    def _validate(self) -> dict:
+        if self.config.ajet.enable_swarm_mode:
+            return {}
 
-            reward_tensor, reward_extra_infos_dict = compute_reward(test_batch)
-            scores = reward_tensor.sum(-1).cpu().tolist()
-            sample_scores.extend(scores)
-            sample_uids.extend(test_batch.non_tensor_batch["uid"])
+        main_val_dataset = self.get_val_dataset()
+        self.parallel_env.current_global_steps = self.global_steps
+        logger.info("Starting validate rollout")
+        context_tracker_arr, _, val_metrics = self._rollout_val_dataset(
+            target_dataset=main_val_dataset,
+            target_dataset_name="main_val_dataset",
+            mode="validate",
+            epoch="test.1",
+        )
+        logger.info("Completed validate rollout")
 
-            self.checkpoint_manager.update_weights(self.global_steps)
+        samples = self.parallel_env.trajectories_to_samples(context_tracker_arr, drop_remainder_for_world_size=False)
+        inputs = [self.tokenizer.decode(s.prompt_ids, skip_special_tokens=True) for s in samples]
+        outputs = [self.tokenizer.decode(s.response_ids, skip_special_tokens=True) for s in samples]
+        scores = [float(s.step_reward) for s in samples]
+        sample_uids = [s.task_id for s in samples]
+        self._maybe_log_val_generations(inputs=inputs, outputs=outputs, scores=scores)
 
-            # collect num_turns of each prompt
-            if "__num_turns__" in test_batch.non_tensor_batch:
-                sample_turns.append(test_batch.non_tensor_batch["__num_turns__"])
-
-            data_source_lst.append(
-                test_batch.non_tensor_batch.get("data_source", ["unknown"] * reward_tensor.shape[0])
-            )
-            break  # hack to escape the loop after one batch
-
-        self._maybe_log_val_generations(inputs=sample_inputs, outputs=sample_outputs, scores=sample_scores)
-
-        # dump generations
         val_data_dir = self.config.trainer.get("validation_data_dir", None)
         if val_data_dir:
             self._dump_generations(
-                inputs=sample_inputs,
-                outputs=sample_outputs,
-                gts=sample_gts,
-                scores=sample_scores,
-                reward_extra_infos_dict=reward_extra_infos_dict,
+                inputs=inputs,
+                outputs=outputs,
+                gts=[None] * len(samples),
+                scores=scores,
+                reward_extra_infos_dict={"reward": scores, "uid": sample_uids},
                 dump_path=val_data_dir,
             )
 
-        for key_info, lst in reward_extra_infos_dict.items():
-            assert len(lst) == 0 or len(lst) == len(sample_scores), f"{key_info}: {len(lst)=}, {len(sample_scores)=}"
-
-        if merged:
-            print("_merge_validation_results validate result will be merged")
-            return {
-                "data_sources": data_source_lst,
-                "sample_uids": sample_uids,
-                "sample_turns": sample_turns,
-                "reward_extra_infos_dict": reward_extra_infos_dict,
-            }
-        data_sources = np.concatenate(data_source_lst, axis=0)
-        return {**self._val_metrics_update(data_sources, sample_uids, reward_extra_infos_dict, sample_turns), **val_metrics}
+        metric_dict = {}
+        if samples:
+            metric_dict = self._val_metrics_update(
+                data_sources=["unknown"] * len(samples),
+                sample_uids=sample_uids,
+                reward_extra_infos_dict={"reward": scores},
+                sample_turns=[len(s.messages) for s in samples],
+            )
+        val_metrics = {**metric_dict, **val_metrics}
+        self._append_to_markdown(self.config.ajet.trainer_common.val_print_to_markdown_file_path, val_metrics)
+        return val_metrics
 
     def _rollout_val_dataset(self, target_dataset, target_dataset_name, mode, epoch):
         """
@@ -1156,7 +932,7 @@ class AjetRayPPOTrainer(RayPPOTrainer):
             epoch: Current epoch for logging
 
         Returns:
-            Tuple of (ctx_trackers, tasks) containing trajectory results and task definitions
+            Tuple of (ctx_trackers, tasks, val_metrics)
         """
         pass_n = self.config.ajet.trainer_common.val_pass_n
 
@@ -1189,8 +965,6 @@ class AjetRayPPOTrainer(RayPPOTrainer):
         num_all_success_tasks = 0  # number of tasks that is successful among all n attempts
         num_pass_n_tasks = 0  # number of tasks that is successful at least once among n attempts
         for task_id, task_outcomes in task_results.items():
-            # Calculate num_all_success_tasks  # The number of tasks where all were successful in n experiments
-            # Calculate num_pass_n_tasks       # The number of tasks where at least one was successful in n experiments
             assert len(task_outcomes["tag_arr"]) == pass_n, f"expect {pass_n} attempts, but got {len(task_outcomes['tag_arr'])} attempts for task_id={task_id}."
             if all(tag == "success" for tag in task_outcomes["tag_arr"]):
                 num_all_success_tasks += 1
@@ -1240,8 +1014,6 @@ class AjetRayPPOTrainer(RayPPOTrainer):
         return ctx_trackers, tasks, val_metrics
 
     def get_val_dataset(self):
-        from ajet.task_reader import RouterTaskReader
-
         task_reader = RouterTaskReader(
             self.config.ajet.task_reader.type,
             self.config.ajet.task_reader,

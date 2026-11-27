@@ -610,8 +610,19 @@ class VerlRolloutManager(DynamicRolloutManager):
         dataproto = self.samples_to_dataproto(samples)
         return dataproto
 
-    def trajectories_to_samples(self, tracker_array: List[SingleAgentContextTracker]) -> List[Sample]:
-        """Tokenize each tracker into `Sample` objects ready for tensorization."""
+    def trajectories_to_samples(
+        self,
+        tracker_array: List[SingleAgentContextTracker],
+        drop_remainder_for_world_size: bool = True,
+    ) -> List[Sample]:
+        """Tokenize each tracker into `Sample` objects ready for tensorization.
+
+        Args:
+            tracker_array: finished context trackers.
+            drop_remainder_for_world_size: randomly drop samples so the count is divisible by the
+                trainer world size. The verl v1 trainer pads batches itself
+                (``upsample_batch_to_divisible_size``), so it passes ``False``.
+        """
         sample_arr_final = []
         SingleAgentContextTracker.compute_reference_advantage(tracker_array)
         for tracker in tracker_array:
@@ -630,7 +641,7 @@ class VerlRolloutManager(DynamicRolloutManager):
                     )
             sample_arr_final += sample_arr
 
-        if self.config.ajet.backbone in ["verl"]:
+        if drop_remainder_for_world_size and self.config.ajet.backbone in ["verl"]:
             world_size = self.config.trainer.n_gpus_per_node * self.config.trainer.nnodes
             remainder = len(sample_arr_final) % world_size
             if remainder != 0:

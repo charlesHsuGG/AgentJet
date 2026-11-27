@@ -86,46 +86,46 @@ class AsyncLlmBridge(object):
             extra_body = updated_sampling_params.pop("extra_body", {})
             updated_sampling_params.update({"logprobs": 1, "return_token_ids": True, **extra_body})
 
-            # input_messages = copy.deepcopy(messages)
-            # # the input (prompt) sequence as text
-            # prompt_text = ajet_apply_chat_template(
-            #     tokenizer=self.tokenizer,
-            #     conversation=input_messages,
-            #     tools=tools,
-            #     add_generation_prompt=True,
-            #     tokenize=False,
-            # )
-            # # the input (prompt) sequence as input_ids
-            # prompt_token_ids = self.tokenizer(prompt_text)["input_ids"]
-
             server_address = (await self.async_llm_client._acquire_server(request_id))[0]  # pylint: disable=protected_access
-            client = AsyncOpenAI(base_url=f"http://{server_address}/v1", api_key=os.environ.get("OPENAI_API_KEY", "token-abc123"))
+            # verl >= 0.8 load balancers count in-flight requests per server; every acquire
+            # must be paired with a release, otherwise the counters only ever grow.
+            release_server = getattr(self.async_llm_client, "_release_server", None)
+            try:
+                client = AsyncOpenAI(base_url=f"http://{server_address}/v1", api_key=os.environ.get("OPENAI_API_KEY", "token-abc123"))
 
-            tool_names = [tool["function"]["name"] for tool in tools] if tools else []
-            logger.info(f"Sending request to server {server_address} with tools: {tool_names} and params: {updated_sampling_params}")
+                tool_names = [tool["function"]["name"] for tool in tools] if tools else []
+                logger.info(f"Sending request to server {server_address} with tools: {tool_names} and params: {updated_sampling_params}")
 
-            model = updated_sampling_params.pop("model")
-            sample_num = updated_sampling_params.pop("n")
-            tool_choice = updated_sampling_params.pop("tool_choice")
-            response_format = updated_sampling_params.pop("response_format")
-            max_completion_tokens = updated_sampling_params.pop("max_completion_tokens")
-            reasoning_effort = updated_sampling_params.pop("reasoning_effort")
-            completion = await client.chat.completions.create(
-                model=model, messages=messages, tools=tools or [], tool_choice=tool_choice,
-                reasoning_effort=reasoning_effort, response_format=response_format,
-                max_completion_tokens=max_completion_tokens, n=sample_num,
-                extra_body=updated_sampling_params,
-            )
+                model = updated_sampling_params.pop("model")
+                sample_num = updated_sampling_params.pop("n")
+                tool_choice = updated_sampling_params.pop("tool_choice")
+                response_format = updated_sampling_params.pop("response_format")
+                max_completion_tokens = updated_sampling_params.pop("max_completion_tokens")
+                reasoning_effort = updated_sampling_params.pop("reasoning_effort")
+                completion = await client.chat.completions.create(
+                    model=model, messages=messages, tools=tools or [], tool_choice=tool_choice,
+                    reasoning_effort=reasoning_effort, response_format=response_format,
+                    max_completion_tokens=max_completion_tokens, n=sample_num,
+                    extra_body=updated_sampling_params,
+                )
+            finally:
+                if release_server is not None:
+                    release_server(server_address, request_id=request_id)  # pylint: disable=protected_access
 
             message = completion.choices[0].message.model_dump(exclude_unset=True, exclude_none=True)
 
             token_logprobs = []
             if completion.choices[0].logprobs:
                 resp_logprobs = completion.choices[0].logprobs.content
-                token_ids = completion.choices[0].token_ids if hasattr(completion.choices[0], "token_ids") else []
+                token_ids = []
+                if hasattr(completion.choices[0], "token_ids"):
+                    token_ids = completion.choices[0].token_ids
+                elif hasattr(completion.choices[0], "response_token_ids"):
+                    token_ids = completion.choices[0].response_token_ids
+
                 if not token_ids:
-                    token_ids = self.tokenizer([logprob.token for logprob in resp_logprobs], add_special_tokens=False)["input_ids"]
-                    token_ids = [token_id[0] for token_id in token_ids]
+                    tids_array = self.tokenizer([logprob.token for logprob in resp_logprobs], add_special_tokens=False)["input_ids"]
+                    token_ids = [tid for tids in tids_array for tid in tids]
 
                 for i, logprob in enumerate(resp_logprobs):
                     token_logprobs.append(TokenAndProb(
